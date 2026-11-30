@@ -69,6 +69,19 @@ curl -s "https://api.github.com/repos/negative-video/ha-dominion-energy/actions/
 Do not tag a commit whose CI is red. Hassfest and HACS validation only run
 there.
 
+If no run appears within a couple of minutes, the workflow is probably not
+running at all rather than slow. GitHub disables a scheduled workflow after
+sixty days without repository activity, and a disabled workflow ignores
+pushes too. Check, and tell the user if it says `disabled_inactivity`; turning
+it back on is a button in the repository's Actions tab that needs their login:
+
+```bash
+curl -s https://api.github.com/repos/negative-video/ha-dominion-energy/actions/workflows \
+  | python3 -c "import sys, json; [print(w['name'], w['state']) for w in json.load(sys.stdin)['workflows']]"
+```
+
+`Release` has no schedule, so it is never disabled this way.
+
 ## 5. Tag and publish
 
 Ask before this step: it publishes a public release.
