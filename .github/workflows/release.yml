@@ -1,14 +1,17 @@
 name: Release
 
+# Pushing a version tag is the whole release. The tag's own message becomes the
+# release notes, so nothing has to be created by hand afterwards and no GitHub
+# CLI or token is needed on the machine doing the releasing.
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v*"]
 
 permissions: {}
 
 jobs:
   release:
-    name: Create Release Assets
+    name: Publish Release
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -16,25 +19,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Get version from tag
-        id: version
+      # HACS installs the repository contents at the tag, not the ZIP below,
+      # so a manifest that disagrees with its tag is what users would actually
+      # get. Refuse to publish one rather than paper over it in the archive.
+      - name: Check the tag against the manifest
         run: |
-          VERSION=${GITHUB_REF#refs/tags/}
-          VERSION=${VERSION#v}
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          MANIFEST_VERSION="$(jq -r .version custom_components/dominion_energy/manifest.json)"
+          if [ "$TAG_VERSION" != "$MANIFEST_VERSION" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match manifest.json version ${MANIFEST_VERSION}"
+            exit 1
+          fi
 
-      - name: Update manifest version
+      # actions/checkout leaves an annotated tag pointing at the bare commit,
+      # which loses the message. Fetch the tag object itself.
+      - name: Read the release notes from the tag
         run: |
-          cd custom_components/dominion_energy
-          jq --arg version "${{ steps.version.outputs.version }}" '.version = $version' manifest.json > manifest.json.tmp
-          mv manifest.json.tmp manifest.json
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > "${RUNNER_TEMP}/notes.md"
+          cat "${RUNNER_TEMP}/notes.md"
 
       - name: Create ZIP archive
         run: |
           cd custom_components
           zip -r dominion_energy.zip dominion_energy
 
-      - name: Upload release asset
+      - name: Publish the release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: ${{ runner.temp }}/notes.md
           files: custom_components/dominion_energy.zip

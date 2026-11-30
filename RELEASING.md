@@ -2,11 +2,11 @@
 
 ## Overview
 
-Creating a GitHub release triggers the `Release` workflow, which attaches a `dominion_energy.zip` asset.
+Pushing a `vX.Y.Z` tag triggers the `Release` workflow, which publishes the GitHub release — using the tag's message as the release notes — and attaches a `dominion_energy.zip` asset. Nothing is created by hand, and no GitHub CLI or token is needed on the machine doing the releasing.
 
 **HACS does not use that asset.** Using it requires `zip_release` and `filename` keys in `hacs.json`, and this repo sets neither. HACS instead downloads the repository contents at the release tag and copies `custom_components/dominion_energy/`. The ZIP is currently decorative — for manual installation, or in case `hacs.json` gains those keys later.
 
-The practical consequence: **the version in `manifest.json` must be correct in the commit you tag.** The workflow rewrites the manifest inside its own checkout when building the ZIP, but never commits that back, so it has no effect on what HACS installs.
+The practical consequence: **the version in `manifest.json` must be correct in the commit you tag.** The workflow checks that it matches the tag and fails the release if it does not, rather than correcting it inside an archive nobody installs.
 
 ### Why releases matter here
 
@@ -41,21 +41,22 @@ Tagged releases avoid this: HACS fetches `archive/refs/tags/vX.Y.Z.zip`, which r
 
 4. **Wait for CI to pass** on the version bump commit.
 
-5. **Create a GitHub release:**
+5. **Tag the bump commit and push the tag.** Annotated, with the release notes as its message:
    ```bash
-   gh release create vX.Y.Z --title "vX.Y.Z" --notes "Release notes here"
+   git tag -a vX.Y.Z -F notes.md
+   git push origin vX.Y.Z
    ```
-   Or create via the GitHub UI at `https://github.com/<owner>/ha-dominion-energy/releases/new`.
-
-   `<owner>` is whichever repository you are releasing — a fork cuts its own releases, and HACS installs from the repository the user added. The `gh` command above needs no owner: it reads the remote.
+   Write the notes in Markdown, for the person deciding whether to upgrade. `-F` keeps lines starting with `#` only if the tag is created with `--cleanup=verbatim`, so either pass that or use bold text for headings.
 
 6. **The `Release` workflow runs automatically:**
    - Checks out the repo
-   - Updates `manifest.json` version from the git tag (ensures tag and manifest match)
-   - Creates `dominion_energy.zip` from `custom_components/dominion_energy/`
-   - Attaches the ZIP to the GitHub release
+   - Fails if the tag and the `manifest.json` version disagree
+   - Publishes the GitHub release, with the tag's message as its notes
+   - Creates `dominion_energy.zip` from `custom_components/dominion_energy/` and attaches it
 
-7. **Verify** the release asset is attached at `https://github.com/<owner>/ha-dominion-energy/releases`.
+7. **Verify** the release is published, with its asset, at `https://github.com/<owner>/ha-dominion-energy/releases`. `<owner>` is whichever repository you are releasing — a fork cuts its own releases, and HACS installs from the repository the user added.
+
+`.claude/skills/release/SKILL.md` runs all of this, then installs the release on a live Home Assistant and checks that it loaded.
 
 ## Versioning
 
