@@ -196,6 +196,29 @@ class TestStateClasses:
             f"{sensor['key']}: {state_class} is not valid for {device_class}"
         )
 
+    @pytest.mark.parametrize("key", ["daily_usage", "daily_cost", "daily_generation"])
+    def test_a_one_day_total_says_when_it_was_reset(self, key: str) -> None:
+        """Each day's figure replaces the last one; it does not add to it.
+
+        `total_increasing` records the difference when a value goes up, so
+        35.2 kWh followed by 38.7 kWh would be recorded as 3.5. That only ever
+        worked because the value dropped to zero every night while the next
+        day was unpublished. It no longer does, so the reset has to be stated.
+        """
+        sensor = next(s for s in ALL_SENSORS if s["key"] == key)
+        assert sensor["state_class"] == "SensorStateClass.TOTAL"
+        assert sensor.get("last_reset_fn") == "_data_day_start"
+
+    @pytest.mark.parametrize("sensor", ALL_SENSORS, ids=ALL_KEYS)
+    def test_last_reset_only_accompanies_a_total(self, sensor: dict[str, Any]) -> None:
+        """Home Assistant rejects `last_reset` on any other state class."""
+        if "last_reset_fn" in sensor:
+            assert sensor["state_class"] == "SensorStateClass.TOTAL", sensor["key"]
+
+    def test_the_entity_exposes_last_reset(self) -> None:
+        node = _function("last_reset", "DominionEnergySensor")
+        assert "last_reset_fn" in ast.unparse(node)
+
     @pytest.mark.parametrize("sensor", ALL_SENSORS, ids=ALL_KEYS)
     def test_measurement_kwh_sensors_declare_no_device_class(
         self, sensor: dict[str, Any]

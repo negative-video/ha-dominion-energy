@@ -49,6 +49,10 @@ TO_REDACT: set[str] = {
     CONF_PASSWORD,
     CONF_REFRESH_TOKEN,
     CONF_SERVICE_ADDRESS,
+    # Built from the account number, or from the account and meter numbers
+    # joined by an underscore, so it gives away exactly what the two entries
+    # above hide. `statistic_id_scope` reports the useful part of it.
+    CONF_STATISTIC_ID_PREFIX,
     CONF_USERNAME,
     # Defensive extras: keys the config flow does not write today but that a
     # future change (or an upstream rename) could plausibly introduce.
@@ -128,6 +132,22 @@ def describe_service_region(address: Any) -> str | None:
     if not matches:
         return "unknown"
     return matches[0] if len(matches) == 1 else "ambiguous"
+
+
+def describe_statistic_scope(prefix: Any, account_number: Any) -> str | None:
+    """Say which statistic ID scheme an entry uses, without quoting the ID.
+
+    The prefix itself is the account number, alone or followed by the meter
+    number, so it is redacted. Which of the two it is still matters to a
+    support request -- an account-scoped entry is a legacy install sharing its
+    statistics stream with nothing, a meter-scoped one is not -- and that much
+    can be said structurally.
+    """
+    if not prefix:
+        return None
+    if account_number and str(prefix) == str(account_number):
+        return "account"
+    return "meter"
 
 
 def _as_iso(value: Any) -> str | None:
@@ -299,6 +319,10 @@ def build_diagnostics(
             ),
             "service_region": describe_service_region(
                 entry_data.get(CONF_SERVICE_ADDRESS)
+            ),
+            "statistic_id_scope": describe_statistic_scope(
+                entry_data.get(CONF_STATISTIC_ID_PREFIX),
+                entry_data.get(CONF_ACCOUNT_NUMBER),
             ),
             # Presence, not value: which credentials are stored determines
             # whether automatic re-authentication can even be attempted.

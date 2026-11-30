@@ -20,8 +20,10 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_ACCOUNT_NUMBER, CONF_METER_NUMBER, CONF_SERVICE_ADDRESS, DOMAIN
+from .const import CONF_ACCOUNT_NUMBER, CONF_METER_NUMBER, DOMAIN
 from .coordinator import DominionEnergyConfigEntry, DominionEnergyCoordinator
+
+DEVICE_MODEL = "Electric meter"
 
 
 @dataclass(frozen=True)
@@ -95,7 +97,6 @@ def resolve_identity(
     """Resolve the unique-ID prefix and device this entry's entities use."""
     account_number = entry.data[CONF_ACCOUNT_NUMBER]
     meter_number = entry.data.get(CONF_METER_NUMBER)
-    service_address = entry.data.get(CONF_SERVICE_ADDRESS)
 
     if meter_number is None or _uses_legacy_identity(
         hass, entry, account_number, meter_number
@@ -118,13 +119,17 @@ def resolve_identity(
         identifiers={(DOMAIN, device_identifier)},
         name=device_name,
         manufacturer="Dominion Energy",
+        # Set explicitly, and to something that is not the service address.
+        # The address used to go here, which put a street address in the device
+        # registry: on the device page, and in everything that reads the
+        # registry -- voice assistants, registry dumps, tools given access to
+        # the instance. Diagnostics redacts the same value for the same reason.
+        # A field left out is left alone on upgrade, so naming one is also what
+        # overwrites the address on installs that already have it.
+        model=DEVICE_MODEL,
         entry_type=DeviceEntryType.SERVICE,
         configuration_url="https://myaccount.dominionenergy.com",
     )
-
-    # Add service address as model if available
-    if service_address:
-        device_info["model"] = service_address
 
     return DominionEntityIdentity(
         unique_id_prefix=unique_id_prefix, device_info=device_info

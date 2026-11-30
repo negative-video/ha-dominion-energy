@@ -213,6 +213,11 @@ def fake_entry_data() -> dict[str, Any]:
         "account_number": FAKE_ACCOUNT_NUMBER,
         "meter_number": FAKE_METER_NUMBER,
         "service_address": FAKE_SERVICE_ADDRESS,
+        # Made of the two identifiers above, so it leaks both unless it is
+        # redacted in its own right. It was not, for as long as the fixture
+        # left it out: a real diagnostics download showed it in clear beside
+        # a redacted account_number and meter_number.
+        "statistic_id_prefix": f"{FAKE_ACCOUNT_NUMBER}_{FAKE_METER_NUMBER}",
     }
 
 

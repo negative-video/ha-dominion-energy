@@ -183,6 +183,8 @@ coordinator = _load_coordinator()
 
 aggregate_hourly_generation = coordinator.aggregate_hourly_generation
 statistics_window_is_fetchable = coordinator.statistics_window_is_fetchable
+fetch_can_wait = coordinator.fetch_can_wait
+PUBLICATION_EARLIEST_HOUR = coordinator.PUBLICATION_EARLIEST_HOUR
 days_with_generation = coordinator.days_with_generation
 filter_incomplete_days_allowing_generation = (
     coordinator.filter_incomplete_days_allowing_generation
@@ -1329,6 +1331,10 @@ class TestEveryChainIsSeededFromTheRewriteWindow:
     chain happened to end then adds the overlapping day on top of a sum which
     already contains it.
 
+    The seeding itself lives in `_async_write_statistics_window`, which the
+    incremental update and the reconciliation both go through, so there is one
+    place a window is written and one rule for what it continues from.
+
     The damage is invisible in the hourly rows -- every one of them stays
     individually correct -- because the whole duplicate lands in the cumulative
     sum at the first hour of the window. The Energy Dashboard reads a day's cost
@@ -1344,23 +1350,38 @@ class TestEveryChainIsSeededFromTheRewriteWindow:
     """
 
     @staticmethod
-    def _update_statistics() -> ast.AsyncFunctionDef:
+    def _method(name: str) -> ast.AsyncFunctionDef:
         tree = ast.parse((COMPONENT_DIR / "coordinator.py").read_text())
         return next(
             n
             for n in ast.walk(tree)
-            if isinstance(n, ast.AsyncFunctionDef) and n.name == "_update_statistics"
+            if isinstance(n, ast.AsyncFunctionDef) and n.name == name
         )
+
+    def _update_statistics(self) -> ast.AsyncFunctionDef:
+        return self._method("_update_statistics")
+
+    def _write_window(self) -> ast.AsyncFunctionDef:
+        return self._method("_async_write_statistics_window")
 
     def test_the_last_cost_statistic_is_not_in_reach(self) -> None:
         """Not a parameter, so the tempting wrong seed is not there to grab."""
-        args = [arg.arg for arg in self._update_statistics().args.args]
-        assert "last_cost_stat" not in args, args
+        for node in (self._update_statistics(), self._write_window()):
+            args = [arg.arg for arg in node.args.args + node.args.kwonlyargs]
+            assert "last_cost_stat" not in args, args
+
+    def test_the_update_writes_through_the_shared_window_writer(self) -> None:
+        """No sum is seeded, and nothing is written, anywhere else."""
+        node = self._update_statistics()
+        calls = [ast.unparse(c.func) for c in ast.walk(node) if isinstance(c, ast.Call)]
+        assert "self._async_write_statistics_window" in calls, calls
+        assert "async_add_external_statistics" not in calls, calls
+        assert not any(call.endswith("_get_sum_before") for call in calls), calls
 
     def test_every_chain_is_seeded_the_same_way(self) -> None:
         seeded = {
             target.id: ast.unparse(assign.value)
-            for assign in ast.walk(self._update_statistics())
+            for assign in ast.walk(self._write_window())
             if isinstance(assign, ast.Assign)
             for target in assign.targets
             if isinstance(target, ast.Name) and target.id.endswith("_sum")
@@ -1372,7 +1393,7 @@ class TestEveryChainIsSeededFromTheRewriteWindow:
         }, seeded
 
     def test_the_seed_reads_the_row_before_the_window(self) -> None:
-        node = self._update_statistics()
+        node = self._write_window()
         windows = [
             ast.unparse(assign.value)
             for assign in ast.walk(node)
@@ -1396,10 +1417,65 @@ class TestEveryChainIsSeededFromTheRewriteWindow:
         """`reset_chains` is the one branch that may seed from nothing."""
         seed = next(
             n
-            for n in ast.walk(self._update_statistics())
+            for n in ast.walk(self._write_window())
             if isinstance(n, ast.AsyncFunctionDef) and n.name == "seed"
         )
         assert "reset_chains" in ast.unparse(seed), ast.unparse(seed)
+
+    def test_the_window_is_priced_from_its_place_in_the_billing_period(self) -> None:
+        """The tier position is seeded the way the sums are.
+
+        Leaving it out prices every incremental update from the first tier,
+        which is invisible in review -- the call still type-checks and every
+        test of the pricing itself still passes -- and went unnoticed for
+        months. Asserted here for the same reason the sums are.
+        """
+        node = self._write_window()
+        seeds = [
+            ast.unparse(assign.value)
+            for assign in ast.walk(node)
+            if isinstance(assign, ast.Assign)
+            for target in assign.targets
+            if isinstance(target, ast.Name) and target.id == "period_kwh_before"
+        ]
+        assert len(seeds) == 1, seeds
+        assert "_async_period_usage_before" in seeds[0], seeds[0]
+        assert "start_date" in seeds[0], seeds[0]
+
+        aggregations = [
+            ast.unparse(call)
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call)
+            and ast.unparse(call.func) == "self._aggregate_hourly"
+        ]
+        assert len(aggregations) == 1, aggregations
+        assert "period_kwh_before" in aggregations[0], aggregations[0]
+
+    def test_a_backfill_is_priced_from_its_place_too(self) -> None:
+        node = self._method("_backfill_statistics")
+        aggregations = [
+            ast.unparse(call)
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call)
+            and ast.unparse(call.func) == "self._aggregate_hourly"
+        ]
+        assert len(aggregations) == 1, aggregations
+        assert "period_kwh_before" in aggregations[0], aggregations[0]
+
+    def test_the_last_statistic_is_read_with_its_state(self) -> None:
+        """`_update_statistics` reads `state` to recognize a stale zero row.
+
+        A statistic type that was not asked for comes back absent, not as an
+        error, and absent read as zero: every chain that was already up to
+        date looked like it ended in a stale zero, on every restart.
+        """
+        node = self._method("_async_last_statistic")
+        requested = [
+            {element.value for element in n.elts if isinstance(element, ast.Constant)}
+            for n in ast.walk(node)
+            if isinstance(n, ast.Set)
+        ]
+        assert requested == [{"state", "sum"}], requested
 
 
 class _StandInExpiry:
@@ -1514,3 +1590,148 @@ class TestAnUnreachableLoginIsNotABadPassword:
         )
         broad = source.split("except Exception")[1]
         assert "UNREACHABLE" in broad, broad
+
+
+class TestFetchCanWait:
+    """When a cycle is served from memory instead of the API.
+
+    Measured on a real meter over eleven consecutive mornings, yesterday's
+    data appeared between 06:12 and 06:14. Polling before that cost a full
+    password login an hour, six or seven a night, to be told nothing.
+    """
+
+    @staticmethod
+    def _at(hour: int, minute: int = 0) -> datetime:
+        return datetime(2026, 11, 30, hour, minute, tzinfo=NY)
+
+    def test_nothing_cached_always_fetches(self) -> None:
+        assert fetch_can_wait(None, self._at(3)) is False
+        assert fetch_can_wait(None, self._at(15)) is False
+
+    def test_yesterday_in_hand_waits_all_day(self) -> None:
+        for hour in (0, 5, 6, 12, 23):
+            assert fetch_can_wait(date(2026, 11, 29), self._at(hour)) is True
+
+    def test_overnight_the_previous_day_is_all_there_is(self) -> None:
+        """After midnight the newest complete day is the one before yesterday."""
+        for hour in range(PUBLICATION_EARLIEST_HOUR):
+            assert fetch_can_wait(date(2026, 11, 28), self._at(hour, 59)) is True
+
+    def test_polling_resumes_when_publication_becomes_possible(self) -> None:
+        assert (
+            fetch_can_wait(date(2026, 11, 28), self._at(PUBLICATION_EARLIEST_HOUR))
+            is False
+        )
+        assert fetch_can_wait(date(2026, 11, 28), self._at(14)) is False
+
+    def test_a_source_that_is_further_behind_is_always_asked(self) -> None:
+        """Two days old is not the nightly gap; something is catching up."""
+        assert fetch_can_wait(date(2026, 11, 27), self._at(2)) is False
+
+    def test_the_window_closes_before_the_earliest_observed_publication(self) -> None:
+        assert PUBLICATION_EARLIEST_HOUR <= 6
+
+
+class TestTheCycleReportsThePublishedDay:
+    """`_async_fetch_data` works from the newest published day, not yesterday.
+
+    Needs a live recorder to run, so the wiring is asserted on the source. The
+    decision itself is `usage.latest_published_day`, tested in test_usage.py.
+    """
+
+    @staticmethod
+    def _fetch() -> ast.AsyncFunctionDef:
+        tree = ast.parse((COMPONENT_DIR / "coordinator.py").read_text())
+        return next(
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.AsyncFunctionDef) and n.name == "_async_fetch_data"
+        )
+
+    def _calls(self, name: str) -> list[str]:
+        return [
+            ast.unparse(call)
+            for call in ast.walk(self._fetch())
+            if isinstance(call, ast.Call) and ast.unparse(call.func).endswith(name)
+        ]
+
+    @pytest.mark.parametrize(
+        "callee",
+        [
+            "usage_profile",
+            "compare_to_typical_day",
+            "baseline_load",
+            "_insert_statistics",
+            "_async_reconcile_statistics",
+        ],
+    )
+    def test_nothing_downstream_is_handed_yesterday(self, callee: str) -> None:
+        calls = self._calls(callee)
+        assert calls, f"{callee} is no longer called from _async_fetch_data"
+        for call in calls:
+            assert "data_day" in call, call
+            assert "yesterday" not in call, call
+
+    def test_the_payload_is_labeled_with_the_day_it_describes(self) -> None:
+        (payload,) = self._calls("DominionEnergyData")
+        assert "data_date=data_day" in payload
+        assert "month_end_date=data_day" in payload
+
+    def test_unpublished_days_are_dropped_before_anything_is_computed(self) -> None:
+        node = self._fetch()
+        filtered = [
+            n.lineno
+            for n in ast.walk(node)
+            if isinstance(n, ast.Call)
+            and ast.unparse(n.func) == "filter_incomplete_days_allowing_generation"
+        ]
+        totals = [
+            n.lineno
+            for n in ast.walk(node)
+            if isinstance(n, ast.Assign)
+            and any(
+                isinstance(t, ast.Name) and t.id == "daily_total" for t in n.targets
+            )
+        ]
+        assert len(filtered) == 1 and len(totals) == 1
+        assert filtered[0] < totals[0]
+
+    def test_the_cache_follows_the_same_day(self) -> None:
+        assigned = {
+            ast.unparse(assign.value)
+            for assign in ast.walk(self._fetch())
+            if isinstance(assign, ast.Assign)
+            for target in assign.targets
+            if ast.unparse(target) == "self._cached_data_date"
+        }
+        assert assigned == {"data_day", "None"}, assigned
+
+    def test_reconciliation_runs_before_the_audit_and_the_cache(self) -> None:
+        """A rewrite in flight must leave the day uncached for another look."""
+        source = ast.unparse(self._fetch())
+        reconcile = source.index("_async_reconcile_statistics")
+        assert reconcile < source.index("_async_audit_cost_statistics")
+        assert reconcile < source.index("self._cached_data_date = data_day")
+
+
+class TestReauthLogsNoIdentity:
+    """The username is an email address, and these lines get pasted into issues."""
+
+    def test_no_log_call_in_the_reauth_path_names_the_user(self) -> None:
+        tree = ast.parse((COMPONENT_DIR / "coordinator.py").read_text())
+        node = next(
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.AsyncFunctionDef) and n.name == "_async_attempt_reauth"
+        )
+        logged = [
+            ast.unparse(call)
+            for call in ast.walk(node)
+            if isinstance(call, ast.Call)
+            and ast.unparse(call.func).startswith("_LOGGER.")
+        ]
+        assert logged
+        offenders = [
+            call for call in logged if "username" in call or "password" in call
+        ]
+        assert not offenders, offenders

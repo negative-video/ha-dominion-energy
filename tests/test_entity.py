@@ -151,6 +151,28 @@ class TestDeviceIdentity:
         expected = LEGACY_DEVICE_NAME_TEMPLATE.format(account_number=ACCOUNT)
         assert rendered == [expected]
 
+    def test_the_service_address_stays_out_of_the_device_registry(self) -> None:
+        """It used to be the device's model.
+
+        That put a street address on the device page and in everything that
+        reads the registry -- the same value diagnostics goes out of its way
+        to redact.
+        """
+        source = ENTITY_PATH.read_text()
+        assert "CONF_SERVICE_ADDRESS" not in source
+        assert "service_address" not in ast.unparse(_resolve_identity())
+
+    def test_the_model_is_set_so_an_upgrade_overwrites_the_old_one(self) -> None:
+        """A field left out of DeviceInfo is left untouched in the registry."""
+        device_infos = [
+            call
+            for call in ast.walk(_resolve_identity())
+            if isinstance(call, ast.Call) and ast.unparse(call.func) == "DeviceInfo"
+        ]
+        assert len(device_infos) == 1
+        keywords = {kw.arg: ast.unparse(kw.value) for kw in device_infos[0].keywords}
+        assert keywords.get("model") == "DEVICE_MODEL", keywords
+
     def test_additional_meters_get_a_distinguishing_device_name(self) -> None:
         distinguishing = [
             template for template in self._device_names() if "meter_number" in template

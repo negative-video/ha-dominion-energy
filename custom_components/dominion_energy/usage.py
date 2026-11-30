@@ -9,7 +9,7 @@ datetimes), so ``astimezone(UTC)`` is enough to normalize them.
 from __future__ import annotations
 
 from calendar import monthrange
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from statistics import median
@@ -31,6 +31,25 @@ MIN_NONZERO_INTERVALS = 4
 # 50 on fall-back) and extends into the last hours of the day.
 MIN_COMPLETE_DAY_INTERVALS = 44
 MIN_COMPLETE_DAY_LAST_HOUR = 22
+
+# The API pads the hours of a day it has not published yet with zero rows, so
+# a day that is only partly there arrives looking structurally complete: every
+# interval present, the first few real and the rest 0.000. A day whose readings
+# stop and are followed by more zero intervals than this is one of those.
+#
+# Six hours, on purpose. The one seen in the wild (2026-11-01, the DST
+# fall-back day) had 46 zero intervals after four real ones, so anything from
+# a couple of hours up would have caught it; the margin is for a household
+# that really does import nothing for an evening. Shorter gaps are left to
+# `find_mismatched_days()`, which catches them a day later.
+MAX_TRAILING_ZERO_INTERVALS = 12
+
+# How far a recorded day may sit from the same day's interval data before it is
+# rewritten. Both sides come from the same half-hour readings, so a healthy day
+# agrees to the last float digit; the floor only keeps accumulated rounding
+# from ever counting, and the ratio keeps a Green Button day (whole kWh per
+# hour) that is merely rounded from being confused with one that is missing.
+RECONCILE_TOLERANCE_KWH = 0.05
 
 
 class UsageInterval(Protocol):
@@ -213,6 +232,7 @@ def billing_period_start(target: date, anchor: date | None) -> date:
 def filter_incomplete_days[IntervalT: UsageInterval](
     intervals: Sequence[IntervalT],
     min_nonzero_intervals: int = MIN_NONZERO_INTERVALS,
+    max_trailing_zero_intervals: int = MAX_TRAILING_ZERO_INTERVALS,
 ) -> tuple[list[IntervalT], list[date]]:
     """Drop days with zero or suspiciously incomplete data.
 
@@ -221,21 +241,40 @@ def filter_incomplete_days[IntervalT: UsageInterval](
     most likely not published by the API yet; recording them would leave
     permanent zero-value statistics behind.
 
+    So is a day whose readings stop and are followed by a long run of zeros.
+    That is what a half-published day looks like, and counting non-zero
+    intervals alone does not see it: 2026-11-01 arrived with exactly
+    ``MIN_NONZERO_INTERVALS`` real readings and 46 zeros, passed, and was
+    recorded as 2.9 kWh for a day that turned out to be 44.7.
+
     Returns the intervals to keep and the sorted list of days that were dropped.
     """
     totals: dict[date, float] = {}
     nonzero: dict[date, int] = {}
+    last_reading: dict[date, datetime] = {}
     for interval in intervals:
         day = interval.timestamp.date()
         totals[day] = totals.get(day, 0.0) + interval.consumption
         nonzero.setdefault(day, 0)
         if interval.consumption > 0:
             nonzero[day] += 1
+            if day not in last_reading or interval.timestamp > last_reading[day]:
+                last_reading[day] = interval.timestamp
+
+    # Zero intervals after the day's last real reading. Counted in a second
+    # pass because the input is not guaranteed to be in order.
+    trailing_zeros: dict[date, int] = {}
+    for interval in intervals:
+        day = interval.timestamp.date()
+        if day in last_reading and interval.timestamp > last_reading[day]:
+            trailing_zeros[day] = trailing_zeros.get(day, 0) + 1
 
     bad_days = {
         day
         for day, total in totals.items()
-        if total == 0 or nonzero[day] < min_nonzero_intervals
+        if total == 0
+        or nonzero[day] < min_nonzero_intervals
+        or trailing_zeros.get(day, 0) > max_trailing_zero_intervals
     }
     if not bad_days:
         return list(intervals), []
@@ -256,10 +295,60 @@ def day_looks_complete(intervals: Sequence[UsageInterval]) -> bool:
     return max(i.timestamp.hour for i in intervals) >= MIN_COMPLETE_DAY_LAST_HOUR
 
 
+def latest_published_day(
+    intervals: Iterable[UsageInterval], not_after: date
+) -> date | None:
+    """Return the newest day present in ``intervals``, no later than ``not_after``.
+
+    Meant to be handed intervals that have already been through
+    `filter_incomplete_days()`, so "present" means "published". The API fills
+    in yesterday some hours after midnight; until it does, the newest day worth
+    reporting is the one before, and this is what finds it.
+    """
+    days = {i.timestamp.date() for i in intervals}
+    return max((day for day in days if day <= not_after), default=None)
+
+
+def with_period_cumulative[IntervalT: UsageInterval](
+    intervals: Iterable[IntervalT],
+    period_start_of: Callable[[date], date],
+    initial_cumulative_kwh: float = 0.0,
+) -> Iterator[tuple[IntervalT, float]]:
+    """Yield each interval with the kWh used earlier in its billing period.
+
+    A tiered tariff prices a kWh by how many came before it since the meter
+    was last read, so this number is what makes a cost right or wrong.
+
+    ``initial_cumulative_kwh`` is what the period containing the *first*
+    interval had already used before that interval. It is the whole point of
+    the parameter: the intervals handed in are rarely a billing period from its
+    first day. A statistics update is usually a single day, and starting that
+    day's count from zero prices all of it in the first tier however deep into
+    the period it falls. That shipped: for months every day written by an
+    incremental update carried the under-800 kWh rate -- 1.5 c/kWh too high on
+    winter usage past the boundary, 0.3 c/kWh too low in summer -- while the
+    days written by a multi-day backfill beside them were tiered correctly.
+
+    Later periods in the same batch start from zero, as they should.
+    """
+    cumulative_kwh = initial_cumulative_kwh
+    current_period: date | None = None
+
+    for interval in sorted(intervals, key=lambda i: i.timestamp):
+        period = period_start_of(interval.timestamp.date())
+        if current_period is not None and period != current_period:
+            cumulative_kwh = 0.0
+        current_period = period
+
+        yield interval, cumulative_kwh
+        cumulative_kwh += interval.consumption
+
+
 def aggregate_hourly[IntervalT: UsageInterval](
     intervals: Iterable[IntervalT],
     cost_fn: Callable[[IntervalT, float], float],
     period_start_of: Callable[[date], date],
+    initial_cumulative_kwh: float = 0.0,
 ) -> tuple[dict[datetime, float], dict[datetime, float]]:
     """Aggregate 30-minute intervals into hourly consumption and cost buckets.
 
@@ -267,6 +356,9 @@ def aggregate_hourly[IntervalT: UsageInterval](
     earlier in the same billing period (tiered schedules price on period-to-date
     usage). ``period_start_of`` maps a date onto the start of its billing period;
     the cumulative counter resets whenever that changes.
+    ``initial_cumulative_kwh`` is what the first interval's period had used
+    before it -- see `with_period_cumulative()` for why a caller that leaves
+    it at zero is almost certainly mispricing.
 
     Buckets are keyed by the local hour start — run them through
     :func:`deduplicate_hourly_by_utc` before building statistics.
@@ -278,22 +370,16 @@ def aggregate_hourly[IntervalT: UsageInterval](
     """
     hourly_consumption: dict[datetime, float] = {}
     hourly_cost: dict[datetime, float] = {}
-    cumulative_kwh = 0.0
-    current_period: date | None = None
 
-    for interval in sorted(intervals, key=lambda i: i.timestamp):
-        period = period_start_of(interval.timestamp.date())
-        if period != current_period:
-            cumulative_kwh = 0.0
-            current_period = period
-
+    for interval, cumulative_kwh in with_period_cumulative(
+        intervals, period_start_of, initial_cumulative_kwh
+    ):
         hour_start = interval.timestamp.replace(minute=0, second=0, microsecond=0)
         if hour_start not in hourly_consumption:
             hourly_consumption[hour_start] = 0.0
             hourly_cost[hour_start] = 0.0
         hourly_consumption[hour_start] += interval.consumption
         hourly_cost[hour_start] += cost_fn(interval, cumulative_kwh)
-        cumulative_kwh += interval.consumption
 
     return hourly_consumption, hourly_cost
 
@@ -328,6 +414,50 @@ def build_cumulative_statistics(
         running += value
         rows.append(CumulativeStatistic(start=utc_dt, state=value, sum=running))
     return rows
+
+
+def daily_consumption(intervals: Iterable[UsageInterval]) -> dict[date, float]:
+    """Total kWh per local day."""
+    totals: dict[date, float] = {}
+    for interval in intervals:
+        day = interval.timestamp.date()
+        totals[day] = totals.get(day, 0.0) + interval.consumption
+    return totals
+
+
+def find_mismatched_days(
+    recorded: Mapping[date, float],
+    measured: Mapping[date, float],
+    *,
+    tolerance_kwh: float = RECONCILE_TOLERANCE_KWH,
+) -> list[date]:
+    """Find days whose recorded total disagrees with the meter's own data.
+
+    ``measured`` is the day totals of published interval data and ``recorded``
+    is what the statistics hold for the same days. Returns, sorted, the days in
+    ``measured`` whose recorded total is off by more than ``tolerance_kwh`` --
+    a day missing from ``recorded`` altogether counts as recorded at zero.
+
+    This exists because a day is written once and then never looked at again.
+    The update path decides what to fetch from where the chain *ends*, so a day
+    that was recorded short -- the API published part of it, padded the rest
+    with zeros, and filled it in the next morning -- sits behind the end of the
+    chain forever with every later day stacked on top. 2026-11-01 stayed at
+    2.9 kWh for a month while the API had been reporting 44.7 since the 3rd.
+
+    The cost audit cannot see this either. It compares each day's $/kWh with
+    its neighbors, and a day missing its usage is missing its cost in exact
+    proportion.
+
+    Days only present in ``recorded`` are ignored: history older than the API
+    still serves, or imported from a Green Button export, has nothing here to
+    be measured against.
+    """
+    return sorted(
+        day
+        for day, kwh in measured.items()
+        if abs(recorded.get(day, 0.0) - kwh) > tolerance_kwh
+    )
 
 
 # A day's cost divided by its own usage should sit close to every other day's.

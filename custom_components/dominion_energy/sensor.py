@@ -19,6 +19,7 @@ from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from .const import COST_MODE_SCHEDULE_1
 from .coordinator import DominionEnergyConfigEntry, DominionEnergyData
@@ -45,6 +46,28 @@ class DominionEnergySensorDescription(SensorEntityDescription):  # type: ignore[
     """Describes a Dominion Energy sensor."""
 
     value_fn: Callable[[DominionEnergyData], float | str | date | datetime | None]
+    # When the total this sensor reports started counting. Only for sensors
+    # whose value belongs to one day and is replaced by the next day's.
+    last_reset_fn: Callable[[DominionEnergyData], datetime | None] | None = None
+
+
+def _data_day_start(data: DominionEnergyData) -> datetime | None:
+    """Return midnight at the start of the day the daily figures describe.
+
+    The daily sensors each hold one day's total, and the next day's replaces
+    it -- a different total, not more of the same one. `total_increasing`
+    cannot express that: it treats a higher value as the old total having
+    grown and records only the difference, so 35.2 kWh followed by 38.7 kWh
+    would go down as 3.5. It only ever added up because the value used to dip
+    to zero every night while the next day was unpublished, which read as a
+    meter reset.
+
+    That dip is gone, so the reset is now stated instead of implied: `total`
+    with a `last_reset` that moves when the day does.
+    """
+    if data.data_date is None:
+        return None
+    return dt_util.start_of_local_day(data.data_date)
 
 
 def _last_bill(data: DominionEnergyData) -> BillPeriodData | None:
@@ -79,9 +102,10 @@ SENSORS: tuple[DominionEnergySensorDescription, ...] = (
         translation_key="daily_usage",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
+        state_class=SensorStateClass.TOTAL,
         suggested_display_precision=2,
         value_fn=lambda data: data.daily_total,
+        last_reset_fn=_data_day_start,
     ),
     DominionEnergySensorDescription(
         key="monthly_usage",
@@ -100,6 +124,7 @@ SENSORS: tuple[DominionEnergySensorDescription, ...] = (
         state_class=SensorStateClass.TOTAL,
         suggested_display_precision=2,
         value_fn=lambda data: data.daily_cost,
+        last_reset_fn=_data_day_start,
     ),
     DominionEnergySensorDescription(
         key="monthly_cost",
@@ -348,9 +373,10 @@ GENERATION_SENSORS: tuple[DominionEnergySensorDescription, ...] = (
         translation_key="daily_generation",
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
+        state_class=SensorStateClass.TOTAL,
         suggested_display_precision=2,
         value_fn=lambda data: data.daily_generation_total,
+        last_reset_fn=_data_day_start,
     ),
     DominionEnergySensorDescription(
         key="monthly_generation",
@@ -447,6 +473,14 @@ class DominionEnergySensor(DominionEnergyEntity, SensorEntity):
         if self.coordinator.data is None:
             return None
         return self.entity_description.value_fn(self.coordinator.data)
+
+    @property
+    def last_reset(self) -> datetime | None:
+        """Return when this sensor's total started counting, where it has one."""
+        last_reset_fn = self.entity_description.last_reset_fn
+        if last_reset_fn is None or self.coordinator.data is None:
+            return None
+        return last_reset_fn(self.coordinator.data)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:

@@ -120,11 +120,15 @@ from .usage import (
     billing_period_end,
     billing_period_start,
     build_cumulative_statistics,
+    daily_consumption,
     day_looks_complete,
     deduplicate_hourly_by_utc,
     filter_incomplete_days,
     find_cost_anomalies,
+    find_mismatched_days,
+    latest_published_day,
     shift_months,
+    with_period_cumulative,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -147,6 +151,23 @@ STALE_DATA_GRACE = timedelta(hours=24)
 COST_AUDIT_DAYS = 14
 
 
+# The local hour before which yesterday's data has never been seen to appear.
+#
+# Eleven consecutive mornings on a real meter put publication between 06:12
+# and 06:14 Eastern. Until then every poll is a full password login (the tokens
+# from the previous poll have expired by the time the next one runs) followed
+# by two exports that can only come back with the same day already in hand --
+# six or seven of them a night. Waiting costs nothing: the first poll after
+# this hour is the first one that could have found anything.
+PUBLICATION_EARLIEST_HOUR = 6
+
+# Bumped when the way Schedule 1 prices recorded history changes, so installs
+# rebuild their cost statistics once instead of keeping the old arithmetic.
+# 2: incremental updates seed the tier position from the billing period to
+#    date instead of pricing every day from zero.
+SCHEDULE_1_PRICING_REVISION = 2
+
+
 class ReauthOutcome(Enum):
     """What an automatic re-authentication attempt actually established.
 
@@ -154,8 +175,8 @@ class ReauthOutcome(Enum):
     "Reauthenticate" button in front of the user and is deliberately *not*
     absorbed by `STALE_DATA_GRACE`, so raising it takes every entity
     unavailable at once. That is right for a password the utility no longer
-    accepts and wrong for a router that is rebooting: the refresh token expires
-    about once a day, so any outage long enough to span one cycle used to end
+    accepts and wrong for a router that is rebooting: the tokens do not
+    outlive the hour, so any outage long enough to span one cycle used to end
     with the integration demanding credentials that were never the problem.
     """
 
@@ -287,6 +308,31 @@ def stale_data_is_serviceable(
     if last_success is None:
         return False
     return now - last_success < grace
+
+
+def fetch_can_wait(cached_day: date | None, now: datetime) -> bool:
+    """Return whether this cycle can be served from memory without the API.
+
+    ``cached_day`` is the newest day a complete fetch is held for. Two cases:
+
+    - It is yesterday. The API publishes one day per day, so there is nothing
+      newer to ask for until midnight.
+    - It is the day before, and it is still earlier than
+      `PUBLICATION_EARLIEST_HOUR`. Yesterday is not published yet and will not
+      be for hours, so asking returns what is already held.
+
+    Anything older means the source is behind or this install is catching up,
+    and that is worth a request.
+    """
+    if cached_day is None:
+        return False
+    yesterday = now.date() - timedelta(days=1)
+    if cached_day >= yesterday:
+        return True
+    return (
+        cached_day == yesterday - timedelta(days=1)
+        and now.hour < PUBLICATION_EARLIEST_HOUR
+    )
 
 
 def statistics_window_is_fetchable(start_date: date, data_date: date) -> bool:
@@ -481,7 +527,10 @@ class DominionEnergyData:
     monthly_cost: float
     bill_forecast: BillForecast | None
     # Date tracking for delayed data
-    data_date: date | None  # Which day the daily data represents (yesterday)
+    # Which day the daily data represents: the newest day the API has fully
+    # published. That is yesterday from about 06:15 onward and the day before
+    # until then -- never a day that is still zeros.
+    data_date: date | None
     month_start_date: date | None  # Start of the month range
     month_end_date: date | None  # End of month range (last complete day)
 
@@ -606,9 +655,17 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
         # Options this coordinator was created with, used to tell an options
         # change apart from an entry data change (e.g. refreshed tokens)
         self._options_snapshot: dict[str, Any] = dict(config_entry.options)
-        # Day whose data has already been fetched, so repeated update cycles
-        # within the same day don't re-download the same Excel exports
+        # Newest day a complete fetch is held for, so repeated update cycles
+        # don't re-download the same Excel exports. See `fetch_can_wait()`.
         self._cached_data_date: date | None = None
+        # First day of the statistics window written during the current cycle,
+        # if any. Those rows are queued in the recorder, not committed, so the
+        # reconciliation that follows must not read them back as missing.
+        self._written_from: date | None = None
+        # Days already rewritten by reconciliation in this run. A day that
+        # still disagrees afterwards is left alone rather than rewritten every
+        # cycle: whatever is wrong with it, another identical write won't help.
+        self._reconciled_days: set[date] = set()
         # Consecutive cycles that failed outright. Used to log the first
         # degraded cycle loudly and the rest quietly, and reported in
         # diagnostics so an intermittent API shows up as a count.
@@ -781,7 +838,9 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
             _LOGGER.warning("No stored credentials for auto-reauth")
             return ReauthOutcome.NEEDS_USER
 
-        _LOGGER.info("Attempting automatic re-authentication for %s", username)
+        # The username is an email address and these lines end up in issue
+        # reports, so it is not logged.
+        _LOGGER.info("Attempting automatic re-authentication")
         session = async_get_clientsession(self.hass)
 
         try:
@@ -905,26 +964,26 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
         account_number = self.config_entry.data[CONF_ACCOUNT_NUMBER]
         meter_number = self.config_entry.data[CONF_METER_NUMBER]
 
-        today = dt_util.now().date()
+        now = dt_util.now()
+        today = now.date()
         yesterday = today - timedelta(days=1)
 
         # New data is published at most once a day, and every fetch below is a
-        # server-side Excel export behind a WAF. Skip the whole cycle while the
-        # target day hasn't advanced since the last complete fetch. The cache
-        # lives on the coordinator, so a reload (e.g. after an options change)
-        # always refetches.
+        # server-side Excel export behind a WAF. Skip the whole cycle while
+        # there is nothing newer to be had. The cache lives on the coordinator,
+        # so a reload (e.g. after an options change) always refetches.
         cached = self.data
-        if cached is not None and self._cached_data_date == yesterday:
-            _LOGGER.debug("Data for %s already fetched, skipping API calls", yesterday)
+        if cached is not None and fetch_can_wait(self._cached_data_date, now):
+            _LOGGER.debug(
+                "Data through %s already fetched, skipping API calls",
+                self._cached_data_date,
+            )
             return cached
 
-        # Handle month boundary: determine which month's data we're working with
-        if yesterday.month != today.month:
-            # Yesterday was last day of previous month
-            month_start = yesterday.replace(day=1)
-        else:
-            # Normal case: yesterday is in current month
-            month_start = today.replace(day=1)
+        # The newest published day is yesterday or, until the API catches up,
+        # the day before -- which on the 1st and 2nd is in the previous month.
+        # The window has to reach the start of whichever month that is.
+        earliest_month_start = (yesterday - timedelta(days=1)).replace(day=1)
 
         try:
             # Fetch the bill forecast first: its billing period bounds decide
@@ -946,17 +1005,29 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
             # server-side Excel export behind a WAF and the API returns the
             # same ~68 day workbook whatever range is asked for, so one wide
             # fetch is strictly cheaper than the two narrow ones it replaces.
+            #
+            # It starts at the beginning of the billing period that contains
+            # the start of the month, not at the month itself: a tiered tariff
+            # prices each kWh by how many came before it in the period, so the
+            # month's first days cannot be priced without the days before them.
+            #
+            # And it is never shorter than the backfill window. The export is
+            # the same workbook whatever range is asked for (dompower trims it
+            # afterwards), so the extra weeks cost nothing, and they are what
+            # `_async_reconcile_statistics` checks the recorded days against.
             period_start = bill_forecast.current_period_start if bill_forecast else None
-            window_start = month_start
-            if period_start is not None and period_start < window_start:
-                window_start = period_start
-            window_start = min(window_start, yesterday)
+            period_start_of = self._period_start_of(bill_forecast)
+            window_start = min(
+                period_start_of(earliest_month_start),
+                earliest_month_start,
+                today - timedelta(days=BACKFILL_DAYS),
+            )
 
             # Sorted once here so every slice below is chronological: tiered
             # pricing accumulates in list order, and `latest` is the last
             # element. The API returns rows in order today, but a workbook that
             # came back shuffled would silently mis-tier the whole period.
-            window_intervals = sorted(
+            fetched_intervals = sorted(
                 await self._client.async_get_interval_usage(
                     account_number=account_number,
                     meter_number=meter_number,
@@ -966,22 +1037,41 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
                 key=lambda i: i.timestamp,
             )
 
-            # The API hands back its whole ~68 day workbook whatever range was
-            # asked for, so every slice is bounded on both sides.
-            intervals = [i for i in window_intervals if i.timestamp.date() == yesterday]
+            # Everything below is computed from published days only.
+            #
+            # The API pads a day it has not published yet with zero rows, and
+            # yesterday is such a day from midnight until about 06:15. Taking
+            # those zeros at face value is what used to make "Yesterday's
+            # usage" read 0.0 kWh for six hours every night, turn the unusual
+            # usage sensor on at midnight and off at breakfast, and knock ten
+            # percent off the projected bill until morning (an empty day still
+            # counted as a day observed). So the day everything is reported for
+            # is the newest one that is actually there, and `data_date` says
+            # which day that is.
+            (
+                window_intervals,
+                unpublished_days,
+            ) = filter_incomplete_days_allowing_generation(fetched_intervals)
+            data_day = latest_published_day(window_intervals, yesterday) or yesterday
+            window_intervals = [
+                i for i in window_intervals if i.timestamp.date() <= data_day
+            ]
+            if unpublished_days:
+                _LOGGER.debug(
+                    "Not published yet: %s. Reporting through %s",
+                    unpublished_days,
+                    data_day,
+                )
+            month_start = data_day.replace(day=1)
+
+            intervals = [i for i in window_intervals if i.timestamp.date() == data_day]
             monthly_intervals = [
-                i
-                for i in window_intervals
-                if month_start <= i.timestamp.date() <= yesterday
+                i for i in window_intervals if month_start <= i.timestamp.date()
             ]
             period_intervals = (
                 []
                 if period_start is None
-                else [
-                    i
-                    for i in window_intervals
-                    if period_start <= i.timestamp.date() <= yesterday
-                ]
+                else [i for i in window_intervals if period_start <= i.timestamp.date()]
             )
 
             daily_total = sum(i.consumption for i in intervals)
@@ -997,9 +1087,28 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
             monthly_generation_total = sum(generation_of(i) for i in monthly_intervals)
             has_generation = any(generation_of(i) > 0 for i in window_intervals)
 
-            # Calculate costs
-            daily_cost = self._calculate_cost(intervals, bill_forecast)
-            monthly_cost = self._calculate_cost(monthly_intervals, bill_forecast)
+            # Calculate costs. Priced once over the whole window so each
+            # interval carries its real position in its billing period, then
+            # summed per slice: pricing a slice on its own would start its tier
+            # count from zero, which is right for a billing period and wrong
+            # for a day or a calendar month cut out of the middle of one.
+            interval_costs = self._interval_costs(window_intervals, bill_forecast)
+            daily_cost = round(
+                sum(
+                    cost
+                    for interval, cost in interval_costs
+                    if interval.timestamp.date() == data_day
+                ),
+                2,
+            )
+            monthly_cost = round(
+                sum(
+                    cost
+                    for interval, cost in interval_costs
+                    if month_start <= interval.timestamp.date()
+                ),
+                2,
+            )
 
             (
                 period_to_date_usage,
@@ -1025,8 +1134,8 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
             # Built from the whole fetched window, not the month or period
             # slices: the API returns its full ~68 day workbook whatever range
             # was asked for, so the history is free and already in hand.
-            profile = usage_profile(window_intervals, through=yesterday)
-            day_comparison = compare_to_typical_day(window_intervals, day=yesterday)
+            profile = usage_profile(window_intervals, through=data_day)
+            day_comparison = compare_to_typical_day(window_intervals, day=data_day)
 
             # The baseline is measured in whichever hours this household is
             # habitually quietest, which only the profile knows -- so no
@@ -1034,11 +1143,11 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
             baseline = None
             if profile is not None:
                 hvac_windows = await self._async_hvac_windows(
-                    yesterday - timedelta(days=BASELINE_DAYS - 1), yesterday
+                    data_day - timedelta(days=BASELINE_DAYS - 1), data_day
                 )
                 baseline = baseline_load(
                     window_intervals,
-                    through=yesterday,
+                    through=data_day,
                     quiet_hours=quietest_hours(profile),
                     hvac_windows=hvac_windows,
                 )
@@ -1053,8 +1162,12 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
 
             # Insert/update external statistics for Energy Dashboard
             statistics_settled = await self._insert_statistics(
-                yesterday, bill_forecast, has_generation=has_generation
+                data_day, bill_forecast, has_generation=has_generation
             )
+            if statistics_settled:
+                statistics_settled = await self._async_reconcile_statistics(
+                    window_intervals, data_day, bill_forecast
+                )
             if statistics_settled:
                 await self._async_audit_cost_statistics()
 
@@ -1062,7 +1175,7 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
             # statistics are settled, so a partially published day or a backfill
             # still waiting for the recorder is retried on the next cycle.
             if statistics_settled and day_looks_complete(intervals):
-                self._cached_data_date = yesterday
+                self._cached_data_date = data_day
             else:
                 self._cached_data_date = None
 
@@ -1074,9 +1187,9 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
                 daily_cost=daily_cost,
                 monthly_cost=monthly_cost,
                 bill_forecast=bill_forecast,
-                data_date=yesterday,
+                data_date=data_day,
                 month_start_date=month_start,
-                month_end_date=yesterday,
+                month_end_date=data_day,
                 daily_generation_total=daily_generation_total,
                 monthly_generation_total=monthly_generation_total,
                 has_generation=has_generation,
@@ -1573,16 +1686,48 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
             fixed_rate = options.get(CONF_FIXED_RATE, DEFAULT_FIXED_RATE)
             return interval.consumption * fixed_rate
 
+    def _interval_costs(
+        self,
+        intervals: list[IntervalUsageData],
+        bill_forecast: BillForecast | None,
+    ) -> list[tuple[IntervalUsageData, float]]:
+        """Price each interval at its own position in its billing period.
+
+        For the sensors. The list is expected to start at a billing period
+        boundary, which `_async_fetch_data` arranges by widening its window;
+        anything earlier in the first period is not known here and is taken as
+        nothing.
+        """
+        billing_days = self._billing_period_days(bill_forecast, dt_util.now().date())
+        return [
+            (
+                interval,
+                self._calculate_interval_cost(
+                    interval,
+                    bill_forecast,
+                    cumulative_kwh_before=cumulative_before,
+                    billing_period_days=billing_days,
+                ),
+            )
+            for interval, cumulative_before in with_period_cumulative(
+                intervals, self._period_start_of(bill_forecast)
+            )
+        ]
+
     def _aggregate_hourly(
         self,
         intervals: list[IntervalUsageData],
         bill_forecast: BillForecast | None,
+        period_kwh_before: float = 0.0,
     ) -> tuple[dict[datetime, float], dict[datetime, float]]:
         """Aggregate intervals into hourly consumption and cost buckets.
 
         Tiered pricing accumulates over the billing period reported by the bill
         forecast, and the customer charge is prorated over that same period, so
         statistics agree with the sensors.
+
+        ``period_kwh_before`` is what the first interval's billing period had
+        already used; see `_async_period_usage_before()`.
         """
         billing_days = self._billing_period_days(bill_forecast, dt_util.now().date())
         return aggregate_hourly(
@@ -1594,6 +1739,7 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
                 billing_period_days=billing_days,
             ),
             self._period_start_of(bill_forecast),
+            period_kwh_before,
         )
 
     @staticmethod
@@ -1648,7 +1794,12 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
                 options.get(CONF_PEAK_START_HOUR, DEFAULT_PEAK_START_HOUR),
                 options.get(CONF_PEAK_END_HOUR, DEFAULT_PEAK_END_HOUR),
             ]
-        elif cost_mode != COST_MODE_SCHEDULE_1:
+        elif cost_mode == COST_MODE_SCHEDULE_1:
+            # No options of its own, but the arithmetic has a history. Carrying
+            # the revision here is what makes an upgrade re-price the recorded
+            # days once, through the same path an options change takes.
+            parts.append(f"r{SCHEDULE_1_PRICING_REVISION}")
+        else:
             # Fixed rate mode, and the fallback used by API estimate mode
             parts.append(options.get(CONF_FIXED_RATE, DEFAULT_FIXED_RATE))
         return "|".join(str(part) for part in parts)
@@ -1666,9 +1817,16 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
         """Return `get_last_statistics`' one-row result for a statistic.
 
         Empty (falsy) when the statistic has never been recorded.
+
+        `state` is asked for by name. `_update_statistics` reads it to tell a
+        stale zero row from a real one, and a type that was not requested comes
+        back absent rather than as an error -- which read as zero, so for a
+        long time every up-to-date chain looked like it ended in a stale zero:
+        a scan of sixty days of rows and a "re-fetching to heal stale zeros"
+        log line on every restart, for nothing.
         """
         return await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics, self.hass, 1, statistic_id, True, {"sum"}
+            get_last_statistics, self.hass, 1, statistic_id, True, {"state", "sum"}
         )
 
     @property
@@ -1890,6 +2048,7 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
         False while something still needs another cycle (a backfill waiting for
         the recorder to commit, a rebuild, or a failed fetch).
         """
+        self._written_from = None
         consumption_stat_id, cost_stat_id, generation_stat_id = self._statistic_ids()
         _LOGGER.debug(
             "Checking statistics for %s, %s and %s (data_date=%s)",
@@ -2158,11 +2317,21 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
             _LOGGER.warning("No valid interval data after filtering incomplete days")
             return
 
+        # The window opens wherever sixty days ago happens to fall, which is
+        # almost never the first day of a billing period. On a rebuild the
+        # consumption chain already knows what that period had used by then; on
+        # a first backfill it holds nothing and this is zero.
+        period_kwh_before = await self._async_period_usage_before(
+            self._statistic_ids()[0],
+            min(i.timestamp.date() for i in intervals),
+            bill_forecast,
+        )
+
         # Group intervals by hour for hourly statistics. Tiered pricing and the
         # prorated customer charge follow the billing period from the forecast,
         # not the calendar month (upstream issue #15).
         hourly_consumption, hourly_cost = self._aggregate_hourly(
-            intervals, bill_forecast
+            intervals, bill_forecast, period_kwh_before
         )
 
         # Insert consumption statistics if requested
@@ -2264,8 +2433,8 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
         The window to rewrite is decided from the consumption stream, which is
         the one with the self-healing rules. Every chain -- consumption
         included -- then continues from whatever it held immediately before
-        that window, reseeded once below the branches and never from its own
-        newest row. `last_cost_stat` is deliberately not a parameter: seeding
+        that window, reseeded once in `_async_write_statistics_window` and
+        never from its own newest row. `last_cost_stat` is deliberately not a parameter: seeding
         the cost chain from wherever that chain happened to end is what let one
         day's cost be counted twice.
 
@@ -2402,6 +2571,40 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
             )
             start_date = oldest_available
 
+        return await self._async_write_statistics_window(
+            consumption_stat_id,
+            cost_stat_id,
+            generation_stat_id,
+            start_date,
+            data_date,
+            bill_forecast,
+            reset_chains=reset_chains,
+        )
+
+    async def _async_write_statistics_window(
+        self,
+        consumption_stat_id: str,
+        cost_stat_id: str,
+        generation_stat_id: str | None,
+        start_date: date,
+        data_date: date,
+        bill_forecast: BillForecast | None,
+        *,
+        reset_chains: bool = False,
+    ) -> bool:
+        """Fetch ``start_date``..``data_date`` and (re)write every chain over it.
+
+        Shared by the incremental update, which picks the window from where the
+        consumption chain ends, and by `_async_reconcile_statistics`, which
+        picks it from the first day that disagrees with the meter. Rewriting is
+        safe for both: `async_add_external_statistics` overwrites rows by
+        (statistic_id, start), and the window always runs through to
+        ``data_date``, so no row after it is left carrying an older sum.
+
+        Returns True when the statistics are up to date through data_date.
+        """
+        assert self._client is not None
+
         if not statistics_window_is_fetchable(start_date, data_date):
             _LOGGER.debug(
                 "Statistics already up to date: computed start_date=%s is after "
@@ -2451,14 +2654,26 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
         cost_sum = await seed(cost_stat_id)
         generation_sum = await seed(generation_stat_id)
 
+        # Where the window opens inside its billing period. Without this every
+        # incremental update prices its day from the first tier.
+        period_kwh_before = (
+            0.0
+            if reset_chains
+            else await self._async_period_usage_before(
+                consumption_stat_id, start_date, bill_forecast
+            )
+        )
+
         _LOGGER.info(
             "Fetching statistics update from %s to %s "
-            "(consumption_sum=%.3f, cost_sum=%.3f, generation_sum=%.3f)",
+            "(consumption_sum=%.3f, cost_sum=%.3f, generation_sum=%.3f, "
+            "period_kwh_before=%.3f)",
             start_date,
             data_date,
             consumption_sum,
             cost_sum,
             generation_sum,
+            period_kwh_before,
         )
 
         try:
@@ -2493,7 +2708,7 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
         # prorated customer charge follow the billing period from the forecast,
         # not the calendar month (upstream issue #15).
         hourly_consumption, hourly_cost = self._aggregate_hourly(
-            intervals, bill_forecast
+            intervals, bill_forecast, period_kwh_before
         )
 
         # Build new statistics, continuing the existing cumulative sum chains
@@ -2521,6 +2736,9 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
         async_add_external_statistics(
             self.hass, self._cost_metadata(cost_stat_id), cost_statistics
         )
+        # Queued, not committed: anything reading the recorder back this cycle
+        # will not find these rows yet.
+        self._written_from = start_date
 
         if generation_stat_id:
             generation_statistics = self._statistic_rows(
@@ -2539,6 +2757,173 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
                     generation_statistics,
                 )
         return True
+
+    async def _async_period_usage_before(
+        self,
+        consumption_stat_id: str,
+        day: date,
+        bill_forecast: BillForecast | None,
+    ) -> float:
+        """Return the kWh ``day``'s billing period had used before ``day`` began.
+
+        Read from the recorded consumption chain as the difference between two
+        cumulative sums, the same way the Energy Dashboard reads a day. That
+        makes a rewritten window's pricing depend only on what is recorded
+        immediately before it -- the rule every chain's own sum already follows
+        -- and not on anything held in memory from an earlier fetch.
+
+        Zero when ``day`` opens its period, and zero when the chain does not
+        reach back to the period's start: there is then no way to know, and
+        the first tier is the right price for the first kWh of a history.
+        """
+        period_start = self._period_start_of(bill_forecast)(day)
+        if period_start >= day:
+            return 0.0
+
+        # `_get_sum_before` scans back from the newest row, so it has to be
+        # told how far the period's start is from now.
+        rows_back = ((dt_util.now().date() - period_start).days + 2) * 24
+
+        async def sum_before(boundary: date) -> float | None:
+            return await self._get_sum_before(
+                consumption_stat_id,
+                dt_util.as_utc(dt_util.start_of_local_day(boundary)),
+                count=rows_back,
+            )
+
+        before_period = await sum_before(period_start)
+        before_day = await sum_before(day)
+        if before_period is None or before_day is None:
+            return 0.0
+        return max(before_day - before_period, 0.0)
+
+    async def _async_recorded_daily_kwh(
+        self, consumption_stat_id: str, first_day: date, last_day: date, tz: Any
+    ) -> dict[date, float]:
+        """Return the consumption chain's day totals between two days, inclusive.
+
+        Built from hourly `change` rows and bucketed in ``tz`` -- the zone the
+        interval timestamps carry -- rather than asked for by the day, so the
+        days line up with the interval data's own even on an instance whose
+        configured time zone is not the utility's.
+        """
+        start = datetime.combine(first_day, datetime.min.time(), tzinfo=tz)
+        end = datetime.combine(
+            last_day + timedelta(days=1), datetime.min.time(), tzinfo=tz
+        )
+        rows = await get_instance(self.hass).async_add_executor_job(
+            partial(
+                statistics_during_period,
+                self.hass,
+                dt_util.as_utc(start),
+                dt_util.as_utc(end),
+                {consumption_stat_id},
+                "hour",
+                None,
+                {"change"},
+            )
+        )
+        totals: dict[date, float] = {}
+        for row in rows.get(consumption_stat_id, []):
+            change = row.get("change")
+            if change is None:
+                continue
+            day = dt_util.utc_from_timestamp(float(row["start"])).astimezone(tz).date()
+            totals[day] = totals.get(day, 0.0) + float(change)
+        return totals
+
+    async def _async_reconcile_statistics(
+        self,
+        published_intervals: list[IntervalUsageData],
+        data_date: date,
+        bill_forecast: BillForecast | None,
+    ) -> bool:
+        """Rewrite recorded days that no longer match the meter's own data.
+
+        Every cycle that reaches the API comes back with weeks of interval
+        data, and until this existed all but the newest day of it was used for
+        the sensors and then thrown away. Holding it up against what was
+        recorded is free, and it is the only thing that catches a day the API
+        published short and corrected later -- see `find_mismatched_days()`.
+
+        The rewrite runs from the earliest bad day through ``data_date``, so
+        every chain is reseeded once and every later row is rewritten on top
+        of it; nothing after the repair is left carrying the old sum.
+
+        Returns True when nothing needed rewriting. False means a rewrite was
+        queued and the next cycle should look again rather than be skipped.
+
+        Failures to read the recorder are swallowed: not being able to check is
+        not a reason to fail a refresh that otherwise succeeded.
+        """
+        consumption_stat_id, cost_stat_id, generation_stat_id = self._statistic_ids()
+
+        # Only as far back as a rewrite could be fetched, and never into the
+        # window written a moment ago, whose rows the recorder has not
+        # committed yet and would report as missing.
+        first_day = dt_util.now().date() - timedelta(days=BACKFILL_DAYS - 1)
+        last_day = data_date
+        if self._written_from is not None:
+            last_day = min(last_day, self._written_from - timedelta(days=1))
+        measured = {
+            day: kwh
+            for day, kwh in daily_consumption(published_intervals).items()
+            if first_day <= day <= last_day
+        }
+        if not measured:
+            return True
+
+        try:
+            recorded = await self._async_recorded_daily_kwh(
+                consumption_stat_id,
+                min(measured),
+                max(measured),
+                published_intervals[0].timestamp.tzinfo,
+            )
+        except (HomeAssistantError, KeyError, TypeError, ValueError) as err:
+            _LOGGER.debug("Could not reconcile statistics: %s", err)
+            return True
+
+        mismatched = find_mismatched_days(recorded, measured)
+        if not mismatched:
+            return True
+
+        untried = [day for day in mismatched if day not in self._reconciled_days]
+        if not untried:
+            _LOGGER.debug(
+                "Recorded usage for %s still differs from the interval data "
+                "after a rewrite; leaving it",
+                mismatched,
+            )
+            return True
+        self._reconciled_days.update(mismatched)
+
+        first = mismatched[0]
+        _LOGGER.warning(
+            "Recorded usage for %s is %.2f kWh but the meter's interval data "
+            "says %.2f kWh (%d day(s) differ). The API most likely published "
+            "that day in part and completed it later. Rewriting statistics "
+            "from %s.",
+            first,
+            recorded.get(first, 0.0),
+            measured[first],
+            len(mismatched),
+            first,
+        )
+        generation_exists = bool(
+            (await self._async_last_statistic(generation_stat_id)).get(
+                generation_stat_id
+            )
+        )
+        await self._async_write_statistics_window(
+            consumption_stat_id,
+            cost_stat_id,
+            generation_stat_id if generation_exists else None,
+            first,
+            data_date,
+            bill_forecast,
+        )
+        return False
 
     async def async_import_green_button(
         self, file_paths: list[str], *, dry_run: bool = False
@@ -2782,8 +3167,6 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
 
         for hour in sorted(hourly):
             local = hour.astimezone(local_tz)
-            if cutoff is not None and local.date() < cutoff:
-                continue
             period = (
                 billing_period_start(local.date(), anchor)
                 if anchor is not None
@@ -2793,6 +3176,11 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
                 cumulative = 0.0
                 current_period = period
             kwh = hourly[hour]
+            if cutoff is not None and local.date() < cutoff:
+                # Not priced, but still used: the period the cutoff lands in
+                # has to arrive at it with its tier position intact.
+                cumulative += kwh
+                continue
             priced[hour] = self._calculate_interval_cost(
                 _ImportedInterval(timestamp=local, consumption=kwh),
                 self.data.bill_forecast if self.data else None,

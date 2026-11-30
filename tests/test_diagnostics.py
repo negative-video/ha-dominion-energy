@@ -120,6 +120,7 @@ class TestRedaction:
         "account_number",
         "meter_number",
         "service_address",
+        "statistic_id_prefix",
     )
 
     def test_every_sensitive_key_is_masked(
@@ -471,6 +472,28 @@ class TestHelpers:
     def test_describe_service_region(self, address, expected):
         assert diagnostics.describe_service_region(address) == expected
 
+    @pytest.mark.parametrize(
+        ("prefix", "expected"),
+        [
+            (FAKE_ACCOUNT_NUMBER, "account"),
+            (f"{FAKE_ACCOUNT_NUMBER}_{FAKE_METER_NUMBER}", "meter"),
+            (None, None),
+            ("", None),
+        ],
+    )
+    def test_describe_statistic_scope(self, prefix, expected):
+        assert (
+            diagnostics.describe_statistic_scope(prefix, FAKE_ACCOUNT_NUMBER)
+            == expected
+        )
+
+    def test_statistic_scope_reaches_the_payload_without_the_prefix(
+        self, fake_entry_data, fake_entry_options, fake_coordinator
+    ):
+        result = _build(fake_entry_data, fake_entry_options, fake_coordinator)
+        assert result["account"]["statistic_id_scope"] == "meter"
+        assert result["config_entry"]["data"]["statistic_id_prefix"] == "**REDACTED**"
+
     def test_describe_service_region_returns_only_a_code(self):
         region = diagnostics.describe_service_region(
             "742 Evergreen Terrace, Columbia, SC 29201"
@@ -510,6 +533,7 @@ class TestRedactionConfig:
             "account_number",
             "meter_number",
             "service_address",
+            "statistic_id_prefix",
         }
         assert required <= set(diagnostics.TO_REDACT)
 

@@ -52,7 +52,16 @@ COST_MODE_SCHEDULE_1: Final = "schedule_1"
 # Update interval. The API only publishes complete days, so new data appears at
 # most once a day; each fetch is a server-side Excel export behind a WAF, so we
 # poll conservatively and skip fetches while the target day has not advanced.
-UPDATE_INTERVAL_MINUTES: Final = 60
+#
+# Fifty rather than sixty because of how the tokens behaved on a real account:
+# stored tokens were still accepted 33, 42 and 49 minutes after a login, and
+# were refused at 60 minutes and 4 seconds six polls out of six -- each of
+# which then cost a full password login. Something server-side expires at the
+# hour, and a poll scheduled an hour after the last one *finishes* lands just
+# past it every time. This has not been confirmed from the other side of the
+# boundary yet; if polls 50 minutes apart still log a re-authentication each,
+# the interval is not the lever and can go back.
+UPDATE_INTERVAL_MINUTES: Final = 50
 
 # Historical data backfill on first setup
 # Note: The Dominion API returns ~68 days of 30-minute data regardless of

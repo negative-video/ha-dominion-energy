@@ -26,6 +26,7 @@ from rates import (  # noqa: E402
 from usage import (  # noqa: E402
     COST_ANOMALY_TOLERANCE,
     DEFAULT_BILLING_PERIOD_DAYS,
+    MAX_TRAILING_ZERO_INTERVALS,
     MIN_BILLING_PERIOD_DAYS,
     MIN_COST_ANOMALY_DAYS,
     aggregate_hourly,
@@ -33,11 +34,15 @@ from usage import (  # noqa: E402
     billing_period_end,
     billing_period_start,
     build_cumulative_statistics,
+    daily_consumption,
     day_looks_complete,
     deduplicate_hourly_by_utc,
     filter_incomplete_days,
     find_cost_anomalies,
+    find_mismatched_days,
+    latest_published_day,
     shift_months,
+    with_period_cumulative,
 )
 
 NY = ZoneInfo("America/New_York")
@@ -331,6 +336,102 @@ class TestFilterIncompleteDays:
 
     def test_empty_input(self):
         assert filter_incomplete_days([]) == ([], [])
+
+    def test_drops_a_day_padded_out_with_zeros(self):
+        """2026-11-01 as the API first served it: four readings, 46 zeros.
+
+        Exactly `MIN_NONZERO_INTERVALS` real readings, so the non-zero count
+        waved it through, and all fifty intervals present, so it looked
+        complete. It was recorded as 2.9 kWh; the day was 44.7.
+        """
+        good = make_day(date(2026, 10, 31))
+        # Stepped in UTC so the fall-back day really has its fifty intervals,
+        # the repeated 01:00 hour included, the way the meter reports it.
+        start = datetime(2026, 11, 1, 0, 0, tzinfo=NY).astimezone(UTC)
+        padded = [
+            FakeInterval((start + timedelta(minutes=30 * i)).astimezone(NY), kwh)
+            for i, kwh in enumerate([0.759, 0.759, 0.691, 0.691] + [0.0] * 46)
+        ]
+        assert {i.timestamp.date() for i in padded} == {date(2026, 11, 1)}
+        kept, skipped = filter_incomplete_days(good + padded)
+        assert skipped == [date(2026, 11, 1)]
+        assert kept == good
+
+    def test_padding_is_found_whatever_order_the_rows_arrive_in(self):
+        start = datetime(2026, 11, 1, 0, 0, tzinfo=NY)
+        padded = [
+            FakeInterval(start + timedelta(minutes=30 * i), 0.7 if i < 6 else 0.0)
+            for i in range(48)
+        ]
+        _kept, skipped = filter_incomplete_days(list(reversed(padded)))
+        assert skipped == [date(2026, 11, 1)]
+
+    def test_keeps_a_day_with_a_quiet_evening(self):
+        """Zeros at the end of a day are only padding past a point.
+
+        Up to six hours is left alone: a household can import nothing for an
+        evening, and a shorter gap than that is caught a day later by
+        `find_mismatched_days` instead.
+        """
+        day = make_day(date(2026, 7, 15))
+        quiet = [
+            FakeInterval(
+                i.timestamp, 0.0 if n >= 48 - MAX_TRAILING_ZERO_INTERVALS else 0.5
+            )
+            for n, i in enumerate(day)
+        ]
+        kept, skipped = filter_incomplete_days(quiet)
+        assert skipped == []
+        assert kept == quiet
+
+    def test_one_more_zero_than_that_is_padding(self):
+        day = make_day(date(2026, 7, 15))
+        padded = [
+            FakeInterval(
+                i.timestamp, 0.0 if n >= 47 - MAX_TRAILING_ZERO_INTERVALS else 0.5
+            )
+            for n, i in enumerate(day)
+        ]
+        _kept, skipped = filter_incomplete_days(padded)
+        assert skipped == [date(2026, 7, 15)]
+
+    def test_zeros_in_the_middle_of_a_day_are_not_padding(self):
+        """Only what follows the last real reading counts."""
+        day = make_day(date(2026, 7, 15))
+        gappy = [
+            FakeInterval(i.timestamp, 0.0 if 10 <= n < 40 else 0.5)
+            for n, i in enumerate(day)
+        ]
+        _kept, skipped = filter_incomplete_days(gappy)
+        assert skipped == []
+
+
+class TestLatestPublishedDay:
+    """Which day the sensors report, between midnight and publication."""
+
+    def test_yesterday_once_it_is_there(self):
+        days = make_day(date(2026, 11, 28)) + make_day(date(2026, 11, 29))
+        assert latest_published_day(days, date(2026, 11, 29)) == date(2026, 11, 29)
+
+    def test_the_day_before_while_yesterday_is_still_zeros(self):
+        """The nightly case: the API has rows for yesterday and they are empty.
+
+        Reporting that as "yesterday used 0.0 kWh" is what turned the unusual
+        usage sensor on at midnight and off at breakfast, every day.
+        """
+        fetched = make_day(date(2026, 11, 28)) + make_day(
+            date(2026, 11, 29), kwh_per_interval=0.0
+        )
+        published, pending = filter_incomplete_days(fetched)
+        assert pending == [date(2026, 11, 29)]
+        assert latest_published_day(published, date(2026, 11, 29)) == date(2026, 11, 28)
+
+    def test_never_later_than_the_bound(self):
+        days = make_day(date(2026, 11, 29)) + make_day(date(2026, 11, 30))
+        assert latest_published_day(days, date(2026, 11, 29)) == date(2026, 11, 29)
+
+    def test_nothing_published(self):
+        assert latest_published_day([], date(2026, 11, 29)) is None
 
 
 class TestDayLooksComplete:
@@ -776,3 +877,138 @@ class TestFindCostAnomalies:
 
     def test_it_survives_a_day_with_no_cost(self) -> None:
         assert find_cost_anomalies([*HEALTHY, (date(2026, 8, 19), 50.0, 0.0)]) == []
+
+
+class TestPeriodCumulative:
+    """A day is priced by where it falls in its billing period, not from zero.
+
+    The regression this guards: every incremental statistics update handed
+    `aggregate_hourly` a single day and let its tier count start at zero, so
+    the whole day was priced in the first tier however far into the period it
+    fell. On a real meter, 2026-08-08 (written by a multi-day backfill) carried
+    0.18121 $/kWh -- the over-800 rate -- while 2026-08-15 and -18, later in
+    the same period but written one day at a time, carried 0.17827.
+    """
+
+    ANCHOR = date(2026, 11, 20)
+
+    @staticmethod
+    def _tiered(_interval, cumulative):
+        """1.0 per interval under an 800 kWh boundary, 2.0 over it."""
+        return 1.0 if cumulative < 800 else 2.0
+
+    def test_a_single_day_starts_from_what_the_period_already_used(self):
+        day = make_day(date(2026, 12, 10), kwh_per_interval=1.0)
+        period_start_of = partial(billing_period_start, anchor=self.ANCHOR)
+
+        _consumption, from_zero = aggregate_hourly(day, self._tiered, period_start_of)
+        _consumption, seeded = aggregate_hourly(
+            day, self._tiered, period_start_of, initial_cumulative_kwh=900.0
+        )
+
+        assert sum(from_zero.values()) == pytest.approx(48.0)
+        assert sum(seeded.values()) == pytest.approx(96.0)
+
+    def test_the_boundary_is_crossed_mid_day(self):
+        day = make_day(date(2026, 12, 10), kwh_per_interval=1.0)
+        period_start_of = partial(billing_period_start, anchor=self.ANCHOR)
+        _consumption, cost = aggregate_hourly(
+            day, self._tiered, period_start_of, initial_cumulative_kwh=790.0
+        )
+        # Ten intervals under the boundary, thirty-eight over it.
+        assert sum(cost.values()) == pytest.approx(10 * 1.0 + 38 * 2.0)
+
+    def test_the_seed_belongs_to_the_first_period_only(self):
+        """The day a new period opens starts from zero whatever came before."""
+        last_day = make_day(date(2026, 12, 19), kwh_per_interval=1.0)
+        first_day = make_day(date(2026, 12, 20), kwh_per_interval=1.0)
+        period_start_of = partial(billing_period_start, anchor=self.ANCHOR)
+
+        seen = dict(
+            (interval.timestamp, cumulative)
+            for interval, cumulative in with_period_cumulative(
+                last_day + first_day, period_start_of, initial_cumulative_kwh=1200.0
+            )
+        )
+
+        assert seen[last_day[0].timestamp] == pytest.approx(1200.0)
+        assert seen[last_day[-1].timestamp] == pytest.approx(1247.0)
+        assert seen[first_day[0].timestamp] == 0.0
+        assert seen[first_day[-1].timestamp] == pytest.approx(47.0)
+
+    def test_without_a_seed_nothing_changes(self):
+        day = make_day(date(2026, 12, 10), kwh_per_interval=1.0)
+        period_start_of = partial(billing_period_start, anchor=self.ANCHOR)
+        cumulative = [c for _i, c in with_period_cumulative(day, period_start_of)]
+        assert cumulative == [float(n) for n in range(48)]
+
+    def test_intervals_are_taken_in_time_order(self):
+        day = make_day(date(2026, 12, 10), kwh_per_interval=1.0)
+        period_start_of = partial(billing_period_start, anchor=self.ANCHOR)
+        ordered = [
+            i.timestamp
+            for i, _c in with_period_cumulative(list(reversed(day)), period_start_of)
+        ]
+        assert ordered == sorted(ordered)
+
+
+class TestFindMismatchedDays:
+    """A recorded day is held up against the meter's own data, every cycle.
+
+    The numbers are the real ones. The API first served 2026-11-01 as four
+    readings and 46 zeros; it was recorded as 2.9 kWh, the API was reporting
+    44.719 by the 3rd, and the statistics kept 2.9 for a month because nothing
+    ever looked at a day again once it had been written.
+    """
+
+    RECORDED = {
+        date(2026, 10, 31): 38.267,
+        date(2026, 11, 1): 2.9,
+        date(2026, 11, 2): 30.201,
+        date(2026, 11, 3): 33.688,
+    }
+    MEASURED = {
+        date(2026, 10, 31): 38.267,
+        date(2026, 11, 1): 44.719,
+        date(2026, 11, 2): 30.201,
+        date(2026, 11, 3): 33.688,
+    }
+
+    def test_the_short_day_is_found(self):
+        assert find_mismatched_days(self.RECORDED, self.MEASURED) == [date(2026, 11, 1)]
+
+    def test_matching_history_is_left_alone(self):
+        assert find_mismatched_days(self.MEASURED, self.MEASURED) == []
+
+    def test_float_noise_is_not_a_mismatch(self):
+        """Day totals come back as differences of large cumulative sums."""
+        recorded = {day: kwh + 3e-11 for day, kwh in self.MEASURED.items()}
+        assert find_mismatched_days(recorded, self.MEASURED) == []
+
+    def test_a_day_that_was_never_recorded_counts_as_zero(self):
+        recorded = {
+            day: kwh for day, kwh in self.MEASURED.items() if day != date(2026, 11, 2)
+        }
+        assert find_mismatched_days(recorded, self.MEASURED) == [date(2026, 11, 2)]
+
+    def test_recorded_days_with_nothing_to_measure_against_are_ignored(self):
+        """Older than the API serves, or imported from a Green Button file."""
+        recorded = {**self.MEASURED, date(2025, 6, 1): 61.0}
+        assert find_mismatched_days(recorded, self.MEASURED) == []
+
+    def test_a_day_recorded_too_high_is_found_too(self):
+        recorded = {**self.MEASURED, date(2026, 11, 3): 67.376}
+        assert find_mismatched_days(recorded, self.MEASURED) == [date(2026, 11, 3)]
+
+    def test_results_are_sorted(self):
+        recorded = {day: 0.0 for day in self.MEASURED}
+        assert find_mismatched_days(recorded, self.MEASURED) == sorted(self.MEASURED)
+
+    def test_daily_consumption_feeds_it(self):
+        days = make_day(date(2026, 11, 1), kwh_per_interval=0.5) + make_day(
+            date(2026, 11, 2), kwh_per_interval=0.25
+        )
+        assert daily_consumption(days) == {
+            date(2026, 11, 1): pytest.approx(24.0),
+            date(2026, 11, 2): pytest.approx(12.0),
+        }

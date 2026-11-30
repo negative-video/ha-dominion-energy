@@ -31,9 +31,9 @@
 
 ## What this fork adds
 
-52 commits ahead of upstream and none behind, against a source tree that grew
-from 2,469 lines to 7,534 and a test suite that grew from 18 tests in one file
-to 651 across twelve. Upstream's most recent commit is from March 2026.
+59 commits ahead of upstream and 4 behind, against a source tree that grew
+from 2,468 lines to 8,130 and a test suite that grew from 18 tests in one file
+to 793 across twelve. Upstream's most recent commit is from August 2026.
 
 Everything below is a change in behavior, not a refactor. Where a number
 appears it was measured against a real meter or a real incident.
@@ -62,14 +62,39 @@ twelve hours with the integration entirely gone.
   proves the API is answering. This one stops advancing the moment cycles
   start failing, and diagnostics reports the consecutive failure count beside it.
 - A rejected login and an unreachable one are now different things. The
-  refresh token expires about once a day, so before this any WAN outage
-  spanning one cycle ended with the integration demanding credentials that
-  were never the problem.
+  tokens do not outlive the hour, so before this any WAN outage spanning one
+  cycle ended with the integration demanding credentials that were never the
+  problem.
 - API errors carry the response body into the log — squashed onto one line,
   truncated, with account and meter numbers masked. `str(ApiError)` is
   `"API error: 400"` and nothing more, which cannot distinguish an inverted
   date window from an unentitled account from a WAF block page. The incident
   above was undiagnosable for exactly that reason.
+
+### It checks recorded days against the meter, and prices them where they fall
+
+Two faults that left every individual number looking plausible, both found by
+reading a live recorder back months later.
+
+- **A day the API published in part stayed that way.** 2026-11-01 first
+  arrived as four real readings and 46 zeros, was recorded as 2.9 kWh, and
+  kept that figure for a month after the API had started reporting 44.7 —
+  nothing looked at a day again once it was written. Each cycle now compares
+  every recorded day the API still serves with the interval data it has just
+  fetched anyway, and rewrites from the first one that differs. A day padded
+  out with zeros is also no longer mistaken for a published one.
+- **Every day written by a daily update was priced in the first tier.**
+  Schedule 1 charges one rate up to 800 kWh in a billing period and another
+  beyond it, and a one-day update started its count from zero. On a real
+  meter 2026-08-08, written by a multi-day backfill, carried the over-800
+  rate, while the 15th and 18th — later in the same period, written a day at
+  a time — carried the under-800 one. That is 1.5¢/kWh too high on winter
+  usage past the boundary. Each window is now priced from the period-to-date
+  usage recorded immediately before it, and existing installs re-price their
+  recorded cost once on upgrade.
+
+The cost audit below could not see either: it compares each day's $/kWh with
+its neighbors, and a day missing its usage is missing its cost in proportion.
 
 ### It notices when recorded history is wrong, and offers to fix it
 
@@ -184,7 +209,7 @@ them:
 
 ### Testing
 
-651 tests across twelve files, up from 18 in one. They are plain stdlib pytest
+793 tests across twelve files, up from 18 in one. They are plain stdlib pytest
 and deliberately avoid importing `homeassistant`, so the bulk of the logic —
 tariff math, usage aggregation, DST handling, ESPI parsing, diagnostics
 redaction — is decidable without a Home Assistant checkout. A second CI job
@@ -277,7 +302,7 @@ Under "Configure" → **Usage insights**:
 | Sensor | Description | State Class |
 |--------|-------------|-------------|
 | Latest interval usage | Most recent 30-minute reading (kWh) | measurement |
-| Yesterday's usage | Previous day's total consumption (kWh) | total_increasing |
+| Yesterday's usage | Previous day's total consumption (kWh) | total |
 | Current month usage | Month-to-date consumption (kWh) | total_increasing |
 | Yesterday's cost | Estimated cost for previous day ($) | total |
 | Current month cost | Estimated cost for month-to-date ($) | total |
@@ -338,7 +363,7 @@ If your meter reports excess generation, three more sensors appear automatically
 | Estimated last bill charges | What the Schedule 1 tariff model computes for the last bill ($) |
 | Rate model drift | How far that estimate lands from the real bill (%) |
 | Rate schedule effective date | Effective date of the newest tariff data bundled with this integration |
-| Last successful update | When a poll last actually reached the API |
+| Last successful update | When an update cycle last completed without a failure |
 
 > **Note**: **Billing period end** is an estimate, and has to be. The API
 > publishes no next-scheduled-meter-read date anywhere — 46 leaf keys across
@@ -354,7 +379,7 @@ If your meter reports excess generation, three more sensors appear automatically
 
 > **Tip**: **Rate model drift** is a staleness alarm. Dominion re-files its riders periodically — the fuel factor typically changes around July 1 — and this integration ships the rates hard-coded. A drift figure that suddenly grows means the bundled tariff data has fallen behind and should be refreshed. See [docs/rate-schedules.md](docs/rate-schedules.md).
 
-> **Note**: The Dominion Energy API only provides data for **completed days**. Yesterday's data typically becomes available the following morning. The daily and interval sensors carry a `data_date` attribute showing which day the data represents; the monthly sensors carry `month_start` and `month_end`.
+> **Note**: The Dominion Energy API only provides data for **completed days**. Yesterday's data typically becomes available the following morning, a little after 6 AM Eastern. Until it does, the sensors keep describing the day before rather than reading zero, and the API is not polled overnight. The daily and interval sensors carry a `data_date` attribute showing which day the data represents; the monthly sensors carry `month_start` and `month_end`.
 
 ## Energy Dashboard
 
@@ -379,7 +404,7 @@ This integration provides **external statistics** for the Home Assistant Energy 
 
 `{prefix}` is `{account_number}_{meter_device_id}` for any entry added since this scheme landed, so two meters on one account can never write into the same stream. Installations that already had account-scoped statistics keep using the bare account number, because external statistics cannot be renamed in place and changing the ID would orphan their history.
 
-The exact IDs are easiest to find by searching for "dominion" in the Energy Dashboard's statistic picker rather than typing them out. The `statistic_id_prefix` in the diagnostics download also shows the resolved value.
+The exact IDs are easiest to find by searching for "dominion" in the Energy Dashboard's statistic picker rather than typing them out. The diagnostics download says only whether the prefix is account- or meter-scoped (`statistic_id_scope`); the value itself is redacted, since it is made of the account and meter numbers.
 
 To add generation to the Energy Dashboard, use **Add solar production** rather than **Add consumption**.
 
@@ -467,12 +492,12 @@ If that fails (for example, Dominion asks for a new verification code):
 2. Click the notification to start the re-authentication flow
 3. Confirm or update your username/password and complete TFA again
 
-> **One re-login per day is the healthy pattern, not a fault.** The access
-> token lasts 30 minutes and the per-day cache skips whole cycles, so the
-> tokens usually go a full day untouched and the refresh token has expired by
-> the time the next real fetch comes round. A daily
-> `Refresh token expired, attempting auto-reauth` followed by
-> `Successfully re-authenticated` is the integration working correctly.
+> **A re-login on most real fetches is the healthy pattern, not a fault.**
+> Once a day's data is in hand the remaining cycles are served from memory, so
+> the tokens sit untouched for hours and have expired by the time the next
+> real fetch comes round. `Refresh token expired, attempting auto-reauth`
+> followed by `Successfully re-authenticated`, once or twice a morning, is the
+> integration working correctly.
 
 ## Troubleshooting
 
