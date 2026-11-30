@@ -1215,31 +1215,24 @@ class DominionEnergyCoordinator(DataUpdateCoordinator[DominionEnergyData]):
                 "Authentication failed - please re-authenticate"
             ) from err
         except CannotConnectError as err:
-            # dompower's `_async_request` re-raises only
-            # `(InvalidAuthError, ApiError, RateLimitError)`. `TokenExpiredError`
-            # is a *sibling* of `InvalidAuthError` under `AuthenticationError`,
-            # not a subclass, so an expired refresh token falls through to its
-            # bare `except Exception` and comes back as `CannotConnectError`.
-            #
-            # Left unhandled that is not a cosmetic mislabel: the expiry never
-            # reaches the branch above, so auto-reauth never runs and
-            # `ConfigEntryAuthFailed` is never raised. Home Assistant shows no
-            # "Reauthenticate" button and the entry just retries forever, which
-            # is what made every expiry look like the integration had broken.
-            #
-            # The wrap uses `raise ... from err`, so the original is on
-            # `__cause__` and can be recovered exactly, without matching on the
-            # message text.
-            if isinstance(err.__cause__, TokenExpiredError):
-                return await self._async_handle_token_expiry(
-                    err.__cause__, allow_reauth=allow_reauth
-                )
+            # Nothing to unwrap here. dompower re-raises its whole
+            # authentication hierarchy untouched (since 0.4.0), so an expired
+            # refresh token arrives as the `TokenExpiredError` handled above
+            # and this really is a connection that could not be made --
+            # including a request given up after dompower's 120 second
+            # ceiling, which is new in 0.4.1.
             raise UpdateFailed(f"Cannot connect to Dominion Energy API: {err}") from err
         except ApiError as err:
             if err.status_code in (401, 403):
                 raise ConfigEntryAuthFailed(
                     "Authentication failed - please re-authenticate"
                 ) from err
+            # Everything else, including an `ApiError` with no status code at
+            # all: from 0.4.1 that is how dompower reports a 200 it could not
+            # use -- a block page where a workbook was expected, a null where a
+            # number belongs. Those used to escape as `BadZipFile` or
+            # `TypeError`, which nothing here caught, so the grace window
+            # never applied to them.
             raise UpdateFailed(self._describe(err)) from err
 
     def _describe(self, err: Exception) -> str:

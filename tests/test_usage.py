@@ -338,19 +338,20 @@ class TestFilterIncompleteDays:
         assert filter_incomplete_days([]) == ([], [])
 
     def test_drops_a_day_padded_out_with_zeros(self):
-        """2026-11-01 as the API first served it: four readings, 46 zeros.
+        """2026-11-01 as the API first served it: four readings, 44 zeros.
 
         Exactly `MIN_NONZERO_INTERVALS` real readings, so the non-zero count
-        waved it through, and all fifty intervals present, so it looked
+        waved it through, and all 48 intervals present, so it looked
         complete. It was recorded as 2.9 kWh; the day was 44.7.
+
+        48, although it is the fall-back day: the export has one column for
+        the hour that happens twice, so the day has no extra intervals.
         """
         good = make_day(date(2026, 10, 31))
-        # Stepped in UTC so the fall-back day really has its fifty intervals,
-        # the repeated 01:00 hour included, the way the meter reports it.
-        start = datetime(2026, 11, 1, 0, 0, tzinfo=NY).astimezone(UTC)
+        start = datetime(2026, 11, 1, 0, 0, tzinfo=NY)
         padded = [
-            FakeInterval((start + timedelta(minutes=30 * i)).astimezone(NY), kwh)
-            for i, kwh in enumerate([0.759, 0.759, 0.691, 0.691] + [0.0] * 46)
+            FakeInterval(start + timedelta(minutes=30 * i), kwh)
+            for i, kwh in enumerate([0.759, 0.759, 0.691, 0.691] + [0.0] * 44)
         ]
         assert {i.timestamp.date() for i in padded} == {date(2026, 11, 1)}
         kept, skipped = filter_incomplete_days(good + padded)
@@ -956,7 +957,7 @@ class TestFindMismatchedDays:
     """A recorded day is held up against the meter's own data, every cycle.
 
     The numbers are the real ones. The API first served 2026-11-01 as four
-    readings and 46 zeros; it was recorded as 2.9 kWh, the API was reporting
+    readings and 44 zeros; it was recorded as 2.9 kWh, the API was reporting
     44.719 by the 3rd, and the statistics kept 2.9 for a month because nothing
     ever looked at a day again once it had been written.
     """

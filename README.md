@@ -31,8 +31,8 @@
 
 ## What this fork adds
 
-59 commits ahead of upstream and 4 behind, against a source tree that grew
-from 2,468 lines to 8,130 and a test suite that grew from 18 tests in one file
+62 commits ahead of upstream and 4 behind, against a source tree that grew
+from 2,468 lines to 8,126 and a test suite that grew from 18 tests in one file
 to 793 across twelve. Upstream's most recent commit is from August 2026.
 
 Everything below is a change in behavior, not a refactor. Where a number
@@ -77,7 +77,7 @@ Two faults that left every individual number looking plausible, both found by
 reading a live recorder back months later.
 
 - **A day the API published in part stayed that way.** 2026-11-01 first
-  arrived as four real readings and 46 zeros, was recorded as 2.9 kWh, and
+  arrived as four real readings and 44 zeros, was recorded as 2.9 kWh, and
   kept that figure for a month after the API had started reporting 44.7 —
   nothing looked at a day again once it was written. Each cycle now compares
   every recorded day the API still serves with the interval data it has just

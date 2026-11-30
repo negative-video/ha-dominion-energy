@@ -1032,8 +1032,8 @@ wheels = [
 
 [[package]]
 name = "dompower"
-version = "0.4.0"
-source = { git = "https://github.com/negative-video/dompower?tag=v0.4.0#e98f772981e9dc3bcf2d0acb17538914259b2039" }
+version = "0.4.1"
+source = { git = "https://github.com/negative-video/dompower?tag=v0.4.1#f6a60c5e65c0a583e2674539338638c23565b29a" }
 dependencies = [
     { name = "aiohttp" },
     { name = "openpyxl" },
@@ -1347,7 +1347,7 @@ typing = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dompower", marker = "extra == 'test-ha'", git = "https://github.com/negative-video/dompower?tag=v0.4.0" },
+    { name = "dompower", marker = "extra == 'test-ha'", git = "https://github.com/negative-video/dompower?tag=v0.4.1" },
     { name = "mypy", marker = "extra == 'typing'", specifier = ">=1.13.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },

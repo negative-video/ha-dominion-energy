@@ -27,8 +27,9 @@ MAX_BILLING_PERIOD_DAYS = 45
 # A day with fewer non-zero intervals than this is treated as incomplete.
 MIN_NONZERO_INTERVALS = 4
 
-# A fully published day has 48 half-hour intervals (46 on DST spring-forward,
-# 50 on fall-back) and extends into the last hours of the day.
+# A fully published day has 48 half-hour intervals and extends into the last
+# hours of the day. Spring-forward has 46. Fall-back has 48 like any other
+# day, not 50: the export has one column for the hour that happens twice.
 MIN_COMPLETE_DAY_INTERVALS = 44
 MIN_COMPLETE_DAY_LAST_HOUR = 22
 
@@ -38,7 +39,7 @@ MIN_COMPLETE_DAY_LAST_HOUR = 22
 # stop and are followed by more zero intervals than this is one of those.
 #
 # Six hours, on purpose. The one seen in the wild (2026-11-01, the DST
-# fall-back day) had 46 zero intervals after four real ones, so anything from
+# fall-back day) had 44 zero intervals after four real ones, so anything from
 # a couple of hours up would have caught it; the margin is for a household
 # that really does import nothing for an evening. Shorter gaps are left to
 # `find_mismatched_days()`, which catches them a day later.
@@ -244,7 +245,7 @@ def filter_incomplete_days[IntervalT: UsageInterval](
     So is a day whose readings stop and are followed by a long run of zeros.
     That is what a half-published day looks like, and counting non-zero
     intervals alone does not see it: 2026-11-01 arrived with exactly
-    ``MIN_NONZERO_INTERVALS`` real readings and 46 zeros, passed, and was
+    ``MIN_NONZERO_INTERVALS`` real readings and 44 zeros, passed, and was
     recorded as 2.9 kWh for a day that turned out to be 44.7.
 
     Returns the intervals to keep and the sorted list of days that were dropped.
@@ -363,10 +364,12 @@ def aggregate_hourly[IntervalT: UsageInterval](
     Buckets are keyed by the local hour start — run them through
     :func:`deduplicate_hourly_by_utc` before building statistics.
 
-    Note: on a DST fall-back day the repeated local hour cannot be split,
-    because two same-zone datetimes differing only in ``fold`` compare and hash
-    equal (PEP 495). Both hours land in the same bucket, so the day's total
-    stays exact but that one UTC hour carries both hours' usage.
+    Note: on a DST fall-back day the repeated local hour is one bucket. The
+    export has a single column for it, so ``dompower`` emits one interval that
+    may carry both hours; and a source that did emit both could not have them
+    split here anyway, because two same-zone datetimes differing only in
+    ``fold`` compare and hash equal (PEP 495). The day's total stays exact
+    and the second 01:00 hour has no row of its own.
     """
     hourly_consumption: dict[datetime, float] = {}
     hourly_cost: dict[datetime, float] = {}
